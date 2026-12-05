@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# 打包中间文件和本机路径，不进仓库
+build/
+dist/
+*.spec
+
+# 设计稿里用过本机账户名称，不能公开
+design-demos.html
+
+# 本机账户库和登录目录万一被复制进来
+.minimax/
+.minimaxcode-account-manager/
+config.json
+auth.json
+**/credentials.json
+**/*token*
+*.exe
+*.exe.old
+
+# 窗口截图不能进仓库
+assets/readme-window.png
+assets/readme-preview.jpg
