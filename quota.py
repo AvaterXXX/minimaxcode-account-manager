@@ -117,22 +117,20 @@ def access_token_from_files(files: dict[str, str]) -> str:
     return str(auth.get("accessToken") or "")
 
 
-def _window_label(row: dict[str, Any], weekly: bool) -> str:
+def _window_label(weekly: bool) -> str:
+    """五小时限额的名字是固定的。start_time 到 end_time 只是这一段还剩多久，不能拿来当名字。"""
     if weekly:
         return "本周"
-    start = _num(row.get("start_time")) or 0
-    end = _num(row.get("end_time")) or 0
-    if end <= start or start <= 0:
-        return "额度"
-    span = end - start
-    # 2026 年的毫秒时间戳大于 1e12，秒级时间戳大约是 1e9。用起点判断单位，
-    # 不能用窗口长度：5 小时只有 1.8e7 毫秒，也会小于 1e12。
-    if start < 1_000_000_000_000:
-        span *= 1000
-    hours = int(round(span / 3_600_000))
-    if hours > 0:
-        return f"{hours}小时"
-    return "额度"
+    return "5小时"
+
+
+def normalize_quota_line(text: str) -> str:
+    """已经存下来的「4小时剩」也按五小时限额显示。"""
+    marker = "小时"
+    index = text.find(marker)
+    if index <= 0 or not text[:index].isdigit():
+        return text
+    return "5小时" + text[index + len(marker) :]
 
 
 class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
@@ -197,7 +195,7 @@ def _one_window(row: dict[str, Any], weekly: bool, now_ms: int) -> dict[str, Any
     used_pct = _num(row.get(f"{prefix}_used_percent"))
     total_pct = _num(row.get(f"{prefix}_total_percent"))
     remain_pct = _num(row.get(f"{prefix}_remaining_percent"))
-    label = _window_label(row, weekly)
+    label = _window_label(weekly)
     resets_at_ms = _reset_at_ms(row, weekly, now_ms)
     if status == 3:
         return {

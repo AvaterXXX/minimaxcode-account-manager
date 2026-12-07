@@ -209,6 +209,23 @@ class ManagerTest(unittest.TestCase):
         )
         self.assertEqual(bob.user_id, "2002")
 
+    def test_before_launch_runs_after_the_login_write(self) -> None:
+        self.write_live(account_files("1001", "Alice"))
+        alice = self.mgr.save_current()
+        self.write_live(account_files("2002", "Bob", token="bob-token"))
+        self.mgr.save_current()
+        self.processes.running = True
+        seen: list[str] = []
+
+        def before_launch() -> None:
+            seen.append(self.mgr.live_info().user_id)
+            seen.append("running" if self.processes.running else "stopped")
+
+        self.mgr.switch_to(alice.id, restart=True, before_launch=before_launch)
+        self.assertEqual(seen, ["1001", "stopped"])
+        self.assertEqual(self.processes.events[0], "kill:42")
+        self.assertEqual(self.processes.events[-1], "launch")
+
     def test_switch_aborts_when_process_remains(self) -> None:
         self.write_live(account_files("1001", "Alice", token="alice-token"))
         alice = self.mgr.save_current()

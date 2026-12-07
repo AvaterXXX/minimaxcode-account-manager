@@ -17,6 +17,7 @@ from quota import (
     access_token_from_files,
     fetch_quota,
     format_reset_time,
+    normalize_quota_line,
     parse_quota_body,
     quota_failure_label,
     split_quota_line,
@@ -164,6 +165,16 @@ class ParseQuotaTest(unittest.TestCase):
                 }
             )
         )
+
+    def test_short_slice_is_still_called_five_hours(self) -> None:
+        row = dict(LIVE_GENERAL)
+        row["start_time"] = 1_796_400_000_000
+        row["end_time"] = 1_796_400_000_000 + 4 * 3_600_000
+        parsed = parse_quota_body(_body([row]))
+        assert parsed is not None
+        self.assertEqual(parsed["windows"][0]["label"], "5小时")
+        self.assertTrue(parsed["line"].startswith("5小时剩"))
+        self.assertEqual(normalize_quota_line("4小时剩 100% · 本周剩 100%"), "5小时剩 100% · 本周剩 100%")
 
     def test_second_timestamp_unit_is_still_five_hours(self) -> None:
         row = dict(LIVE_GENERAL)
@@ -445,6 +456,44 @@ class RefreshQuotaTest(unittest.TestCase):
         self.assertNotIn("access-new", config_text)
         self.assertNotIn("refresh-new", config_text)
         self.assertNotIn(token, config_text)
+
+    def test_current_login_reads_the_token_minimax_already_wrote(self) -> None:
+        stale = account_files("1001", "Alice", token="stale-refresh", expires=1)
+        for rel, text in stale.items():
+            path = self.data / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        saved = self.mgr.save_current()
+        fresh = account_files("1001", "Alice", token="fresh-refresh", expires=9_999_999_999_000)
+        for rel, text in fresh.items():
+            path = self.data / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+        def fake_fetch(access: str, region: str, opener: object = None) -> dict:
+            self.assertEqual(access, "access-fresh-refresh")
+            self.assertEqual(region, "cn")
+            return {
+                "line": "5小时剩 0% · 本周剩 89%",
+                "left": 0,
+                "windows": [
+                    {"label": "5小时", "unlimited": False, "shown": 0, "grant": 100},
+                    {"label": "本周", "unlimited": False, "shown": 89, "grant": 150},
+                ],
+            }
+
+        with patch("manager.fetch_quota", side_effect=fake_fetch), patch(
+            "manager.refresh_grant", side_effect=AssertionError("refreshed the live grant")
+        ):
+            updated = self.mgr.refresh_profile_quota(saved.id)
+        self.assertEqual(updated.quota_error, "")
+        self.assertEqual(updated.auth_status, "ok")
+        self.assertEqual(updated.quota_windows[0]["shown"], 0)
+        self.assertGreater(updated.expires_at_ms or 0, 1)
+        stored = self.mgr.read_profile_files(saved.id)
+        auth_text = next(text for rel, text in stored.items() if rel.endswith("/auth.json"))
+        self.assertIn("fresh-refresh", auth_text)
+        self.assertNotIn("stale-refresh", auth_text)
 
     def test_live_login_is_not_refreshed_when_quota_returns_401(self) -> None:
         files = account_files("1001", "Alice", token="live-refresh", expires=1)

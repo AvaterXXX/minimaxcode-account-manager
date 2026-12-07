@@ -28,6 +28,7 @@ python -m PyInstaller `
     --hidden-import manager `
     --hidden-import oauth_login `
     --hidden-import quota `
+    --hidden-import relay `
     --hidden-import windows_app `
     main.py
 

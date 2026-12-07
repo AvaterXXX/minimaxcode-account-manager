@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 import tkinter as tk
@@ -20,7 +21,16 @@ from manager import (
     effective_auth_status,
     format_expiry,
 )
-from quota import format_reset_time, quota_failure_label, split_quota_line
+from quota import format_reset_time, normalize_quota_line, quota_failure_label, split_quota_line
+from relay import (
+    TaskView,
+    choose_relay_tasks,
+    decide_relay_many,
+    pull_resume_forward,
+    read_task,
+    relay_prompt,
+    task_needs_resume,
+)
 
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -33,6 +43,8 @@ TEXT = "#1A1A1A"
 TEXT_MUTED = "#5C5C5C"
 PRIMARY = "#2563EB"
 PRIMARY_HOVER = "#1D4ED8"
+RELAY = "#C2410C"
+RELAY_HOVER = "#9A3412"
 DANGER = "#DC2626"
 DANGER_BORDER = "#FECACA"
 WARN = "#9A5B00"
@@ -49,6 +61,13 @@ BUTTON_TIPS = {
     "切换后自动重启": "切换账户后自动关掉并重新打开 MiniMax Code，新登录才会生效。",
     "OAuth 登录": "用浏览器新登一个账户，只加入列表，不替换当前登录。",
     "保存当前": "把 MiniMax Code 里正在使用的登录存进账户库，不切换、不退出。",
+    "合并完成项目": (
+        "只有点击之后，才会先告诉你读到了哪些任务，再问你要不要合并额度。"
+        "MiniMax Code 开着的话，正在运行的任务都会算上。没有正在运行的，就用最近这一条还没做完的。"
+        "现在这个账户还有用量的话，这些任务就继续在这个账户上做。"
+        "等这个账户的用量用完了，才会自动换到下一个还有用量的账户，并且重新打开 MiniMax Code，让这些任务一起接着做。"
+        "保存的账户都没有用量了，就等到有用量恢复再继续。任务都做完了，或者你再点击一次，就停下来。"
+    ),
     "导入账户": "从以前导出的快照文件或目录加入一个账户。",
     "重命名": "给选中的账户改一个显示名称，不改登录。",
     "删除账户": "从账户库删掉选中的快照，不退出 MiniMax Code 当前登录。",
@@ -298,6 +317,228 @@ class HoverTip:
             self._destroy_tip()
 
 
+def build_prompt_card(
+    parent: tk.Misc,
+    title: str,
+    body: str,
+    on_close: Any,
+    *,
+    confirm: str | None = None,
+    items: tuple[tuple[str, str], ...] = (),
+    ask: str = "",
+    detail: str = "",
+    more: int = 0,
+) -> ctk.CTkFrame:
+    """窗口中间的白卡片。样式跟右侧操作按钮同一套，不用系统提示框。"""
+    shell = ctk.CTkFrame(parent, fg_color="#E6E6E6", corner_radius=6)
+    card = ctk.CTkFrame(
+        shell,
+        fg_color=BG,
+        corner_radius=4,
+        border_width=1,
+        border_color=BORDER,
+    )
+    card.pack(padx=(0, 2), pady=(0, 3))
+    width_lock = tk.Frame(card, height=1, width=460, bg=BG, borderwidth=0, highlightthickness=0)
+    width_lock.pack(fill="x")
+    width_lock.pack_propagate(False)
+
+    title_font = ctk.CTkFont(family="Segoe UI", size=16, weight="bold")
+    body_font = ctk.CTkFont(family="Segoe UI", size=13)
+    note_font = ctk.CTkFont(family="Segoe UI", size=12)
+    ctk.CTkLabel(
+        card,
+        text=title,
+        font=title_font,
+        text_color=TEXT,
+        anchor="w",
+    ).pack(fill="x", padx=16, pady=(16, 6))
+    ctk.CTkLabel(
+        card,
+        text=body,
+        font=body_font,
+        text_color=TEXT,
+        anchor="w",
+        justify="left",
+        wraplength=428,
+    ).pack(fill="x", padx=16, pady=(0, 10))
+
+    shown = items[:12]
+    if shown:
+        if len(shown) > 4:
+            box: Any = ctk.CTkScrollableFrame(card, fg_color=BG, height=168, corner_radius=0)
+        else:
+            box = ctk.CTkFrame(card, fg_color="transparent")
+        box.pack(fill="x", padx=16, pady=(0, 8))
+        for task_title, note in shown:
+            row = ctk.CTkFrame(box, fg_color=BG_SOFT, corner_radius=4)
+            row.pack(fill="x", pady=(0, 6))
+            ctk.CTkLabel(
+                row,
+                text=task_title,
+                font=body_font,
+                text_color=TEXT,
+                anchor="w",
+                justify="left",
+                wraplength=400,
+            ).pack(fill="x", padx=10, pady=(8, 0))
+            ctk.CTkLabel(
+                row,
+                text=note,
+                font=note_font,
+                text_color=TEXT_MUTED,
+                anchor="w",
+            ).pack(fill="x", padx=10, pady=(0, 8))
+    if more > 0:
+        ctk.CTkLabel(
+            card,
+            text=f"还有 {more} 个，确定之后也会一起接着做。",
+            font=note_font,
+            text_color=TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 8))
+    if ask:
+        ctk.CTkLabel(
+            card,
+            text=ask,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=TEXT,
+            anchor="w",
+            justify="left",
+            wraplength=428,
+        ).pack(fill="x", padx=16, pady=(2, 4))
+    if detail:
+        ctk.CTkLabel(
+            card,
+            text=detail,
+            font=note_font,
+            text_color=TEXT_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=428,
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+    buttons = ctk.CTkFrame(card, fg_color="transparent")
+    buttons.pack(fill="x", padx=16, pady=(4, 16))
+    if confirm:
+        yes = ctk.CTkButton(
+            buttons,
+            text=confirm,
+            width=96,
+            height=32,
+            corner_radius=4,
+            fg_color=RELAY,
+            hover_color=RELAY_HOVER,
+            text_color="#FFFFFF",
+            font=body_font,
+            command=lambda: on_close(True),
+        )
+        yes.pack(side="right")
+        ctk.CTkButton(
+            buttons,
+            text="先不合并",
+            width=96,
+            height=32,
+            corner_radius=4,
+            fg_color="#FFFFFF",
+            hover_color="#F3F3F3",
+            text_color=TEXT,
+            border_width=1,
+            border_color=BORDER,
+            font=body_font,
+            command=lambda: on_close(False),
+        ).pack(side="right", padx=(0, 8))
+    else:
+        yes = ctk.CTkButton(
+            buttons,
+            text="知道了",
+            width=96,
+            height=32,
+            corner_radius=4,
+            fg_color=PRIMARY,
+            hover_color=PRIMARY_HOVER,
+            text_color="#FFFFFF",
+            font=body_font,
+            command=lambda: on_close(True),
+        )
+        yes.pack(side="right")
+
+    shell.update_idletasks()
+    parent_height = parent.winfo_height()
+    if parent_height > 160 and shell.winfo_reqheight() + 32 >= parent_height:
+        shell.place(relx=0.5, y=12, anchor="n")
+    else:
+        shell.place(relx=0.5, rely=0.46, anchor="center")
+    shell.lift()
+
+    def on_escape(_event: Any) -> str:
+        on_close(False)
+        return "break"
+
+    def on_return(_event: Any) -> str:
+        if confirm is None:
+            on_close(True)
+        return "break"
+
+    shell.bind("<Escape>", on_escape)
+    shell.bind("<Return>", on_return)
+    try:
+        yes.focus_set()
+    except tk.TclError:
+        pass
+    return shell
+
+
+def present_prompt_card(
+    parent: tk.Misc,
+    title: str,
+    body: str,
+    *,
+    confirm: str | None = None,
+    items: tuple[tuple[str, str], ...] = (),
+    ask: str = "",
+    detail: str = "",
+    more: int = 0,
+) -> bool:
+    accepted = {"value": False}
+    holder: dict[str, Any] = {}
+
+    def close(ok: bool) -> None:
+        accepted["value"] = ok
+        shell = holder.get("shell")
+        if shell is None:
+            return
+        try:
+            shell.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            if shell.winfo_exists():
+                shell.destroy()
+        except tk.TclError:
+            pass
+
+    shell = build_prompt_card(
+        parent,
+        title,
+        body,
+        close,
+        confirm=confirm,
+        items=items,
+        ask=ask,
+        detail=detail,
+        more=more,
+    )
+    holder["shell"] = shell
+    try:
+        parent.update_idletasks()
+        shell.grab_set()
+        parent.wait_window(shell)
+    except tk.TclError:
+        return False
+    return bool(accepted["value"])
+
+
 class MiniMaxAccountApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
@@ -314,6 +555,10 @@ class MiniMaxAccountApp(ctk.CTk):
         self._notice_after: str | None = None
         self._content: ctk.CTkFrame | None = None
         self._busy = False
+        self._relay_stop = threading.Event()
+        self._relay_thread: threading.Thread | None = None
+        self._relay_ids: list[str] = []
+        self._relay_button: ctk.CTkButton | None = None
         self._selected_id: str | None = None
         self._cards: dict[str, dict[str, Any]] = {}
         self._activation_path: Path | None = None
@@ -422,7 +667,7 @@ class MiniMaxAccountApp(ctk.CTk):
         restart_btn.pack(side="right")
         self._attach_tip(restart_btn, "重启应用")
 
-        sub = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, height=28)
+        sub = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, height=52)
         sub.pack(fill="x")
         sub.pack_propagate(False)
         self.lbl_status = ctk.CTkLabel(
@@ -431,6 +676,8 @@ class MiniMaxAccountApp(ctk.CTk):
             font=self._font(12),
             text_color=PRIMARY,
             anchor="w",
+            justify="left",
+            wraplength=820,
         )
         self.lbl_status.pack(side="left", padx=(16, 8))
         self.chk_restart = ctk.CTkCheckBox(
@@ -476,6 +723,12 @@ class MiniMaxAccountApp(ctk.CTk):
         actions.pack(fill="x", padx=8)
         self._side_btn(actions, "OAuth 登录", self.start_oauth_login, primary=True)
         self._side_btn(actions, "保存当前", self.save_current, primary=True)
+        self._relay_button = self._side_btn(
+            actions,
+            "合并完成项目",
+            self.toggle_project_relay,
+            relay=True,
+        )
         import_btn = self._side_btn(actions, "导入账户", lambda: None)
         import_btn.configure(command=lambda button=import_btn: self._show_import_menu(button))
         self._side_btn(actions, "重命名", self.rename_selected)
@@ -552,9 +805,12 @@ class MiniMaxAccountApp(ctk.CTk):
         command: Any,
         danger: bool = False,
         primary: bool = False,
+        relay: bool = False,
     ) -> ctk.CTkButton:
         if primary:
             fg_color, hover, text_color, border, border_color = PRIMARY, PRIMARY_HOVER, "#FFFFFF", 0, PRIMARY
+        elif relay:
+            fg_color, hover, text_color, border, border_color = RELAY, RELAY_HOVER, "#FFFFFF", 0, RELAY
         elif danger:
             fg_color, hover, text_color, border, border_color = "#FFFFFF", "#FEF2F2", DANGER, 1, DANGER_BORDER
         else:
@@ -621,8 +877,8 @@ class MiniMaxAccountApp(ctk.CTk):
                 color = DANGER
             return [(label, color)]
 
-        def piece(item: dict[str, Any]) -> tuple[str, str]:
-            label = str(item.get("label") or "额度")
+        def piece(item: dict[str, Any], *, hour_window: bool) -> tuple[str, str]:
+            label = "5小时" if hour_window else str(item.get("label") or "额度")
             if item.get("unlimited"):
                 return f"{label}不限", TEXT_MUTED
             shown = item.get("shown")
@@ -632,7 +888,7 @@ class MiniMaxAccountApp(ctk.CTk):
                 return f"{label}已用尽", DANGER
             return f"{label}剩 {int(shown)}%", PRIMARY
 
-        segments = [piece(item) for item in (hour, week) if item]
+        segments = [piece(item, hour_window=item is hour) for item in (hour, week) if item]
         hour_used_up = bool(
             hour
             and not hour.get("unlimited")
@@ -652,7 +908,7 @@ class MiniMaxAccountApp(ctk.CTk):
             reset = item.get("resets_at_ms")
             if not reset:
                 continue
-            label = str(item.get("label") or "额度")
+            label = "5小时" if item is hour else str(item.get("label") or "额度")
             parts.append(f"{label} {format_reset_time(int(reset))}")
         return " · ".join(parts)
 
@@ -735,7 +991,7 @@ class MiniMaxAccountApp(ctk.CTk):
         active = self.mgr.detect_active_match()
         extra = ""
         if active and active.quota_line:
-            extra = " · " + active.quota_line
+            extra = " · " + normalize_quota_line(active.quota_line)
         elif active and active.quota_error:
             extra = " · " + active.quota_error
         self.set_status(f"{running}{extra}", ok=not (active and active.quota_error and not active.quota_line))
@@ -1094,8 +1350,324 @@ class MiniMaxAccountApp(ctk.CTk):
             return
         self.set_status(f"已导出到 {path}")
 
+    def _relay_running(self) -> bool:
+        return self._relay_thread is not None and self._relay_thread.is_alive()
+
+    def _set_relay_button(self, running: bool) -> None:
+        button = self._relay_button
+        if button is None:
+            return
+        if running:
+            button.configure(
+                text="停止合并",
+                fg_color="#FFFFFF",
+                hover_color="#FEF2F2",
+                text_color=DANGER,
+                border_width=1,
+                border_color=DANGER_BORDER,
+            )
+            return
+        button.configure(
+            text="合并完成项目",
+            fg_color=RELAY,
+            hover_color=RELAY_HOVER,
+            text_color="#FFFFFF",
+            border_width=0,
+            border_color=RELAY,
+        )
+
+    def _runtime_db(self) -> Path:
+        return self.mgr.data_dir / "v2" / "sqlite" / "runtime-state.sqlite"
+
+    def _task_label(self, titles: list[str]) -> str:
+        clean = [(title or "").strip() or "未命名任务" for title in titles]
+        if not clean:
+            return "这些任务"
+        if len(clean) == 1:
+            return f"「{clean[0]}」"
+        head = clean[:3]
+        body = "、".join(f"「{name}」" for name in head)
+        if len(clean) > 3:
+            return f"{body}等一共 {len(clean)} 个任务"
+        return body
+
+    def toggle_project_relay(self) -> None:
+        if self._relay_running():
+            self._relay_stop.set()
+            self.set_status("好，马上停下。要是这一次换账户已经开始了，就等这次换完再停。")
+            return
+        if self._busy:
+            return
+        app_running = self.mgr.is_app_running()
+        try:
+            chosen = choose_relay_tasks(self._runtime_db(), app_running=app_running)
+        except Exception as exc:
+            detail = f"读取任务的时候出错了。{exc}"
+            self.set_status(detail, ok=False)
+            present_prompt_card(self, "合并完成项目", detail)
+            return
+        if not chosen:
+            detail = (
+                "我看了一下，现在没有还在做的任务。\n"
+                "MiniMax Code 里也没有正在运行的项目，所以先不合并额度。"
+            )
+            self.set_status(detail.replace("\n", ""))
+            present_prompt_card(self, "合并完成项目", detail)
+            return
+        prompt = relay_prompt(chosen, app_running=app_running)
+        if not present_prompt_card(
+            self,
+            "合并完成项目",
+            prompt.intro,
+            confirm="合并额度",
+            items=prompt.items,
+            ask=prompt.ask,
+            detail=prompt.detail,
+            more=prompt.more,
+        ):
+            self.set_status("好，先不合并。你要开始的时候，再点击一次橙色的「合并完成项目」。")
+            return
+        self._relay_ids = [task.session_id for task in chosen]
+        label = self._task_label([task.title for task in chosen])
+        self._relay_stop = threading.Event()
+        self._relay_thread = threading.Thread(
+            target=self._relay_worker,
+            name="quota-relay",
+            daemon=True,
+        )
+        self._relay_thread.start()
+        self._set_relay_button(True)
+        self.set_status(f"持续监控{label}，当账户限额后，会自动切换其他账户。")
+
+    def _relay_end(self, text: str, *, ok: bool = True) -> None:
+        self._relay_stop.set()
+        self._set_relay_button(False)
+        self.set_status(text, ok=ok)
+        self.refresh_ui()
+
+    def _relay_worker(self) -> None:
+        stop = self._relay_stop
+        db_path = self._runtime_db()
+        watched = list(self._relay_ids)
+        try:
+            if not watched:
+                self.after(
+                    0,
+                    lambda: self._relay_end(
+                        "我看了一下，现在没有还在做、又卡在用量上的任务，所以没有换账户。",
+                        ok=False,
+                    ),
+                )
+                return
+            known_titles = {session_id: "未命名任务" for session_id in watched}
+            last_seen: dict[str, TaskView] = {}
+            switched_at: int | None = None
+            quiet_since: float | None = None
+            told_holding = False
+            told_missing = False
+            while not stop.is_set():
+                for profile in self.mgr.list_profiles():
+                    if stop.is_set():
+                        break
+                    try:
+                        self.mgr.refresh_profile_quota(profile.id)
+                    except Exception:
+                        continue
+                if stop.is_set():
+                    break
+                self.after(0, self.refresh_ui)
+                fresh = []
+                for session_id in watched:
+                    latest = read_task(db_path, session_id)
+                    if latest is None:
+                        latest = last_seen.get(session_id)
+                    if latest is None:
+                        continue
+                    last_seen[session_id] = latest
+                    fresh.append(latest)
+                    if (latest.title or "").strip():
+                        known_titles[session_id] = latest.title.strip()
+                if not fresh:
+                    if not told_missing:
+                        told_missing = True
+                        self.after(
+                            0,
+                            lambda: self.set_status("这会儿没有读到这些任务，我过一会儿再看一次。"),
+                        )
+                    stop.wait(20)
+                    continue
+                told_missing = False
+                open_tasks = [task for task in fresh if task_needs_resume(task)]
+                open_titles = [task.title for task in open_tasks]
+                all_titles = [known_titles[session_id] for session_id in watched]
+                label = self._task_label(open_titles or all_titles)
+                many = len(open_titles) > 1 if open_titles else len(all_titles) > 1
+                current = self.mgr.detect_active_match()
+                current_id = current.id if current else (self.mgr.config.active_id or "")
+                region = current.region if current else ""
+                now_ms = int(time.time() * 1000)
+                decision = decide_relay_many(
+                    fresh,
+                    self.mgr.list_profiles(),
+                    current_id,
+                    region,
+                    now_ms,
+                    switched_at_ms=switched_at,
+                )
+                if decision.action == "done":
+                    if quiet_since is None:
+                        quiet_since = time.monotonic()
+                        done_look = (
+                            f"{label}这一轮看起来已经做完了。我再等一会儿，看看还会不会接着写。"
+                            if many
+                            else f"{label}这一轮看起来已经做完了。我再等一会儿，看看它还会不会接着写。"
+                        )
+                        self.after(0, lambda text=done_look: self.set_status(text))
+                    elif time.monotonic() - quiet_since >= 45:
+                        done_stop = (
+                            f"{label}这一轮都已经做完了，合并就停在这里。之后要再自动换账户，你再点击一次橙色的「合并完成项目」就行。"
+                            if many
+                            else f"{label}这一轮已经做完了，合并就停在这里。之后要再自动换账户，你再点击一次橙色的「合并完成项目」就行。"
+                        )
+                        self.after(0, lambda text=done_stop: self._relay_end(text))
+                        return
+                    stop.wait(20)
+                    continue
+                quiet_since = None
+                if decision.action == "stuck":
+                    reason = decision.reason or "合并先停在这里。"
+                    self.after(0, lambda text=reason: self._relay_end(text, ok=False))
+                    return
+                if decision.action == "switch" and decision.profile_id:
+                    profile = self.mgr.get_profile(decision.profile_id)
+                    name = profile.display_title() if profile else "下一个账户"
+                    if many:
+                        switching = (
+                            f"{label}还有没做完的，现在这个账户的用量已经用完了。"
+                            f"正在换到{name}，MiniMax Code 会关掉，然后再打开，换好之后这些任务会一起接着做。"
+                        )
+                    else:
+                        switching = (
+                            f"{label}还没做完，现在这个账户的用量已经用完了。"
+                            f"正在换到{name}，MiniMax Code 会关掉，然后再打开。"
+                        )
+                    self.after(0, lambda text=switching: self.set_status(text))
+                    resumed = {"ok": False, "any": False}
+
+                    def before_launch(
+                        flag: dict[str, bool] = resumed,
+                        ids: tuple[str, ...] = tuple(watched),
+                    ) -> None:
+                        moment = int(time.time() * 1000)
+                        results: list[bool] = []
+                        for session_id in ids:
+                            latest = read_task(db_path, session_id)
+                            if latest is None or not task_needs_resume(latest):
+                                continue
+                            try:
+                                results.append(pull_resume_forward(db_path, session_id, moment))
+                            except Exception:
+                                results.append(False)
+                        flag["any"] = any(results)
+                        flag["ok"] = bool(results) and all(results)
+
+                    try:
+                        result = self.mgr.switch_to(
+                            decision.profile_id,
+                            restart=True,
+                            before_launch=before_launch,
+                        )
+                    except Exception as exc:
+                        detail = str(exc)
+                        self.after(
+                            0,
+                            lambda text=detail: self._relay_end(
+                                f"这次换账户没有完成，合并已经停了。{text}",
+                                ok=False,
+                            ),
+                        )
+                        return
+                    restart_info = result.get("restart") or {}
+                    if restart_info.get("restarted") and not restart_info.get("launched"):
+                        self.after(
+                            0,
+                            lambda: self._relay_end(
+                                "账户已经换好了，可是 MiniMax Code 没有打开。合并先停在这里，你手动打开 MiniMax Code 就行。",
+                                ok=False,
+                            ),
+                        )
+                        return
+                    switched_at = int(time.time() * 1000)
+                    told_holding = False
+                    if resumed["ok"]:
+                        notice = f"已经换到{name}了。MiniMax Code 重新打开之后，会接着做{label}。"
+                    elif resumed["any"]:
+                        notice = (
+                            f"已经换到{name}了。有的任务会一打开就接着做，"
+                            "有的没有预约继续。停住的话，你在对话框里告诉它继续就行。"
+                        )
+                    elif many:
+                        notice = (
+                            f"已经换到{name}了。这些任务没有自己预约继续。"
+                            "重新打开之后要是停住了，你在对话框里告诉它继续就行。"
+                        )
+                    else:
+                        notice = (
+                            f"已经换到{name}了。这个任务没有自己预约继续。"
+                            "重新打开之后要是停住了，你在 MiniMax Code 的对话框里告诉它继续就行。"
+                        )
+                    self.after(0, lambda text=notice: self.set_status(text))
+                    self.after(0, self.refresh_ui)
+                    stop.wait(20)
+                    continue
+                if decision.action == "wait":
+                    when = format_reset_time(decision.wait_until_ms, now_ms)
+                    if many:
+                        waiting = (
+                            f"保存下来的账户现在都没有用量了。{label}先停一停，等到{when}有用量恢复了，再换过去一起继续做。"
+                        )
+                    else:
+                        waiting = (
+                            f"保存下来的账户现在都没有用量了。{label}先停一停，等到{when}有用量恢复了，再换过去继续做。"
+                        )
+                    self.after(0, lambda text=waiting: self.set_status(text))
+                    stop.wait(20)
+                    continue
+                if decision.action == "holding":
+                    if not told_holding:
+                        told_holding = True
+                        if many:
+                            holding = (
+                                f"刚刚已经换过账户了，正在等这些任务自己接着做：{label}。"
+                                "要是 MiniMax Code 的窗口里停住了，你在对话框里告诉它继续就行。"
+                            )
+                        else:
+                            holding = (
+                                f"刚刚已经换过账户了，正在等{label}自己接着做。"
+                                "要是 MiniMax Code 的窗口里停住了，你在对话框里告诉它继续就行。"
+                            )
+                        self.after(0, lambda text=holding: self.set_status(text))
+                    stop.wait(20)
+                    continue
+                told_holding = False
+                watching = f"持续监控{label}，当账户限额后，会自动切换其他账户。"
+                self.after(0, lambda text=watching: self.set_status(text))
+                stop.wait(20)
+            self.after(
+                0,
+                lambda: self._relay_end(
+                    "合并已经停了。之后要再自动换账户，你再点击一次橙色的「合并完成项目」就行。"
+                ),
+            )
+        except Exception as exc:
+            detail = str(exc)
+            self.after(0, lambda text=detail: self._relay_end(f"合并停了。{text}", ok=False))
+
     def switch_to(self, profile_id: str) -> None:
         if self._busy:
+            return
+        if self._relay_running():
+            messagebox.showinfo("合并进行中", "合并还在进行。你要手动换账户的话，先点击右边的「停止合并」。")
             return
         profile = self.mgr.get_profile(profile_id)
         if not profile:
@@ -1162,6 +1734,9 @@ class MiniMaxAccountApp(ctk.CTk):
 
     def restart_only(self) -> None:
         if self._busy:
+            return
+        if self._relay_running():
+            messagebox.showinfo("合并进行中", "合并还在进行。你要手动重启 MiniMax Code 的话，先点击右边的「停止合并」。")
             return
         if not messagebox.askyesno("重启 MiniMax Code", "结束并重新打开 MiniMax Code？"):
             return

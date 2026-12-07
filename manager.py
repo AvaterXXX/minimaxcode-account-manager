@@ -18,6 +18,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from atomic_io import atomic_write_json, atomic_write_text
@@ -1024,6 +1025,20 @@ class MiniMaxAccountManager:
             files = self.read_profile_files(profile_id)
             region = profile.region
             identity = profile.identity_key
+        live = self.live_info()
+        if identity and live.identity_key == identity:
+            try:
+                live_files = self.read_live_files()
+            except OSError:
+                live_files = {}
+            # 桌面端自己刷新后会把新访问令牌写回数据目录。账户库里的副本可能还是过期的那一份。
+            if live_files and access_token_from_files(live_files) != access_token_from_files(files):
+                synced = self.sync_live_into_store()
+                if synced is not None:
+                    profile_id = synced.id
+                    files = self.read_profile_files(profile_id)
+                    region = synced.region
+                    identity = synced.identity_key
         token = access_token_from_files(files)
         summary: dict[str, Any] = {}
         error = ""
@@ -1112,7 +1127,12 @@ class MiniMaxAccountManager:
                 return None
             return self._upsert(files, make_active=True)
 
-    def switch_to(self, profile_id: str, restart: bool | None = None) -> dict[str, Any]:
+    def switch_to(
+        self,
+        profile_id: str,
+        restart: bool | None = None,
+        before_launch: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             profile = self.get_profile(profile_id)
             if not profile:
@@ -1167,6 +1187,8 @@ class MiniMaxAccountManager:
                 profile.last_used_at = now
                 self.config.active_id = profile.id
                 self.save_config()
+                if before_launch is not None:
+                    before_launch()
             except Exception:
                 try:
                     self.write_live_files(previous_files)
